@@ -231,3 +231,8 @@ add_custom_target(run_test5
 )
 
 add_custom_target(run_all DEPENDS run_test1 run_test2 run_test3 run_test4 run_test5)
+
+# ============================================================
+# Dual-Library 共存测试（模拟 FlashMask + DeepEP 场景）
+# ============================================================
+add_subdirectory(dual_lib_test)

@@ -101,6 +101,19 @@ run_test "test_bootstrap_lock"         "$BUILD_DIR/test_bootstrap_lock"         
 # --- 多 node team 通信测试（需要 >=2 机 16 PE 才能跑满，单机 8 PE 部分测试会 SKIP）---
 run_test "test_multinode_team_comm"    "$BUILD_DIR/test_multinode_team_comm"    "$TOTAL_NP"
 
+# --- Dual-Library 共存测试（模拟 FlashMask + DeepEP）---
+# 需要 >= 8 PE，lib_a 用 per-node world，lib_b 用 4-PE world
+DUAL_LIB_BIN="$BUILD_DIR/dual_lib_test/test_dual_lib"
+DUAL_LIB_DIR="$BUILD_DIR/dual_lib_test"
+if [[ -f "$DUAL_LIB_BIN" ]]; then
+    # 确保运行时能找到 lib_a.so / lib_b.so
+    export LD_LIBRARY_PATH="${DUAL_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+    run_test "test_dual_lib" "$DUAL_LIB_BIN" "$TOTAL_NP"
+else
+    echo ""
+    echo "  SKIP: test_dual_lib (binary not found at $DUAL_LIB_BIN)"
+fi
+
 # --- Bootstrap 锁定测试（需要 2 机 16 PE，Test4 会越界写入，可能 crash）---
 # 放在最后，因为 OOB PE access 可能导致 MPI abort
 if [[ $TOTAL_NP -ge 16 ]]; then
