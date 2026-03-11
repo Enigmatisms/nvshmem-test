@@ -29,6 +29,10 @@
  * 运行方式：
  *   mpirun -np 16 -H node0:8,node1:8 ./test_dual_lib
  *   # 单机 8 GPU 也可：mpirun -np 8 ./test_dual_lib
+ *
+ * Test 3 模式选择（编译时宏）：
+ *   默认：串行交替执行 lib_a / lib_b ring test
+ *   -DTEST3_PARALLEL：两个 pthread 并行执行
  */
 
 #include <cstdio>
@@ -73,6 +77,83 @@ static void check_result(int rank, int rc, const char *lib_name, const char *tes
         printf("  PASS: %s %s\n", lib_name, test_name);
         fflush(stdout);
     }
+}
+
+// ===== Test 3 串行版：主线程交替执行两个 lib 的 ring test =====
+static void test3_serial(int mpi_rank) {
+    static const int RING_ITERS = 10;
+
+    print_header(mpi_rank, "Test 3: Both libs ring test (serial, interleaved)");
+
+    int rc;
+    for (int i = 0; i < RING_ITERS; i++) {
+        rc = lib_a_ring_test(mpi_rank);
+        if (rc != 0) {
+            check_result(mpi_rank, rc, "lib_a", "ring_test serial");
+            return;
+        }
+        rc = lib_b_ring_test(mpi_rank);
+        if (rc != 0) {
+            check_result(mpi_rank, rc, "lib_b", "ring_test serial");
+            return;
+        }
+    }
+
+    char desc_a[128], desc_b[128];
+    snprintf(desc_a, sizeof(desc_a), "ring_test x%d serial (while lib_b active)", RING_ITERS);
+    snprintf(desc_b, sizeof(desc_b), "ring_test x%d serial (while lib_a active)", RING_ITERS);
+    check_result(mpi_rank, 0, "lib_a", desc_a);
+    check_result(mpi_rank, 0, "lib_b", desc_b);
+    MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
+}
+
+// ===== Test 3 并行版：两个线程同时执行两个 lib 的 ring test =====
+static void test3_parallel(int mpi_rank) {
+    static const int RING_ITERS = 10;
+
+    print_header(mpi_rank, "Test 3: Both libs ring test in parallel (threaded)");
+
+    struct thread_arg {
+        int mpi_rank;
+        int iters;
+        int rc;
+    };
+
+    auto thread_a_fn = [](void *arg) -> void * {
+        auto *ta = static_cast<thread_arg *>(arg);
+        for (int i = 0; i < ta->iters; i++) {
+            int r = lib_a_ring_test(ta->mpi_rank);
+            if (r != 0) { ta->rc = r; return nullptr; }
+        }
+        ta->rc = 0;
+        return nullptr;
+    };
+
+    auto thread_b_fn = [](void *arg) -> void * {
+        auto *ta = static_cast<thread_arg *>(arg);
+        for (int i = 0; i < ta->iters; i++) {
+            int r = lib_b_ring_test(ta->mpi_rank);
+            if (r != 0) { ta->rc = r; return nullptr; }
+        }
+        ta->rc = 0;
+        return nullptr;
+    };
+
+    thread_arg arg_a = { mpi_rank, RING_ITERS, -1 };
+    thread_arg arg_b = { mpi_rank, RING_ITERS, -1 };
+
+    pthread_t tid_a, tid_b;
+    pthread_create(&tid_a, nullptr, thread_a_fn, &arg_a);
+    pthread_create(&tid_b, nullptr, thread_b_fn, &arg_b);
+    pthread_join(tid_a, nullptr);
+    pthread_join(tid_b, nullptr);
+
+    char desc_a[128], desc_b[128];
+    snprintf(desc_a, sizeof(desc_a), "ring_test x%d parallel (while lib_b active)", RING_ITERS);
+    snprintf(desc_b, sizeof(desc_b), "ring_test x%d parallel (while lib_a active)", RING_ITERS);
+    check_result(mpi_rank, arg_a.rc, "lib_a", desc_a);
+    check_result(mpi_rank, arg_b.rc, "lib_b", desc_b);
+    MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
 }
 
 int main(int argc, char *argv[]) {
@@ -182,56 +263,11 @@ int main(int argc, char *argv[]) {
     check_result(mpi_rank, rc, "lib_b", "ring_test");
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
 
-    // ===== Test 3: 两个线程并行验证两个 lib 的通信 =====
-    print_header(mpi_rank, "Test 3: Both libs ring test in parallel (threaded)");
-
-    static const int PARALLEL_RING_ITERS = 10;
-
-    struct thread_arg {
-        int mpi_rank;
-        int iters;
-        int rc;  // 0 = success, -1 = failure
-    };
-
-    auto thread_a_fn = [](void *arg) -> void * {
-        auto *ta = static_cast<thread_arg *>(arg);
-        for (int i = 0; i < ta->iters; i++) {
-            int r = lib_a_ring_test(ta->mpi_rank);
-            if (r != 0) { ta->rc = r; return nullptr; }
-        }
-        ta->rc = 0;
-        return nullptr;
-    };
-
-    auto thread_b_fn = [](void *arg) -> void * {
-        auto *ta = static_cast<thread_arg *>(arg);
-        for (int i = 0; i < ta->iters; i++) {
-            int r = lib_b_ring_test(ta->mpi_rank);
-            if (r != 0) { ta->rc = r; return nullptr; }
-        }
-        ta->rc = 0;
-        return nullptr;
-    };
-
-    thread_arg arg_a = { mpi_rank, PARALLEL_RING_ITERS, -1 };
-    thread_arg arg_b = { mpi_rank, PARALLEL_RING_ITERS, -1 };
-
-    pthread_t tid_a, tid_b;
-    pthread_create(&tid_a, nullptr, thread_a_fn, &arg_a);
-    pthread_create(&tid_b, nullptr, thread_b_fn, &arg_b);
-    pthread_join(tid_a, nullptr);
-    pthread_join(tid_b, nullptr);
-
-    {
-        char desc_a[128], desc_b[128];
-        snprintf(desc_a, sizeof(desc_a),
-                 "ring_test x%d parallel (while lib_b active)", PARALLEL_RING_ITERS);
-        snprintf(desc_b, sizeof(desc_b),
-                 "ring_test x%d parallel (while lib_a active)", PARALLEL_RING_ITERS);
-        check_result(mpi_rank, arg_a.rc, "lib_a", desc_a);
-        check_result(mpi_rank, arg_b.rc, "lib_b", desc_b);
-    }
-    MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
+#if defined(TEST3_PARALLEL)
+    test3_parallel(mpi_rank);
+#else
+    test3_serial(mpi_rank);
+#endif
 
     // ===== Test 4: lib_b finalize, verify lib_a unaffected =====
     print_header(mpi_rank, "Test 4: lib_b finalize → verify lib_a");
