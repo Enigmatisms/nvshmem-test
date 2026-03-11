@@ -4,12 +4,16 @@
 # 构建两个独立 .so（各自静态链接 libnvshmem.a），然后链接到一个测试可执行文件。
 # 模拟 Paddle 中 libpaddle.so (DeepEP) + libflashmaskv2.so (FlashMask) 共存场景。
 #
-# 关键 linker flags：
-#   -Wl,-Bsymbolic        : .so 内部符号引用优先解析到本 .so 的定义
-#   -Wl,--exclude-libs,ALL : 防止静态库（libnvshmem.a）的符号被 re-export
+# 符号隔离三层防护：
+#   1. -Wl,--version-script=lib_X.map  : 精确控制导出符号白名单，其余全部 local
+#   2. -Wl,-Bsymbolic                  : .so 内部符号引用优先解析到本 .so 的定义
+#   3. -Wl,--exclude-libs,ALL          : 防止静态库符号被 re-export（兜底）
 #
-# 这两个 flag 共同确保每个 .so 的 NVSHMEM 全局变量（nvshmemi_boot_handle 等）
-# 完全隔离，模拟 Python 以 RTLD_LOCAL 加载两个 .so 的效果。
+# 关键：仅靠 -Bsymbolic + --exclude-libs 不够！
+# 原因：NVSHMEM IBRC transport 中的 pthread_mutex_t 等是 non-static file-scope globals
+#       (ibrc.cpp:174-175)，作为 data symbols 可能不受 -Bsymbolic 保护（-Bsymbolic
+#       主要影响 PLT/函数调用，data symbols 通过 GOT 解析，某些 toolchain 版本下
+#       仍然会被 interpose）。version script 的 "local: *" 才是终极保障。
 # ============================================================
 
 # 使用从父级 CMakeLists.txt 继承的变量：
@@ -36,12 +40,6 @@ set(DUAL_LIB_LINK_LIBS
     pthread
 )
 
-# 符号隔离 linker flags
-set(DUAL_LIB_LINK_OPTIONS
-    -Wl,-Bsymbolic
-    -Wl,--exclude-libs,ALL
-)
-
 # ============================================================
 # lib_a.so (FlashMask-like)
 # ============================================================
@@ -58,7 +56,13 @@ target_compile_options(lib_a PRIVATE
 )
 
 target_link_libraries(lib_a PRIVATE ${DUAL_LIB_LINK_LIBS})
-target_link_options(lib_a PRIVATE ${DUAL_LIB_LINK_OPTIONS})
+
+# 符号隔离：version script (核心) + -Bsymbolic + --exclude-libs (兜底)
+target_link_options(lib_a PRIVATE
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/lib_a.map
+    -Wl,-Bsymbolic
+    -Wl,--exclude-libs,ALL
+)
 
 set_target_properties(lib_a PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
@@ -89,7 +93,12 @@ target_compile_options(lib_b PRIVATE
 )
 
 target_link_libraries(lib_b PRIVATE ${DUAL_LIB_LINK_LIBS})
-target_link_options(lib_b PRIVATE ${DUAL_LIB_LINK_OPTIONS})
+
+target_link_options(lib_b PRIVATE
+    -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/lib_b.map
+    -Wl,-Bsymbolic
+    -Wl,--exclude-libs,ALL
+)
 
 set_target_properties(lib_b PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON
@@ -152,19 +161,23 @@ add_custom_target(run_dual_lib
 # 验证目标：用 nm 检查符号隔离
 # ============================================================
 add_custom_target(verify_symbols
-    COMMAND echo "=== lib_a.so NVSHMEM symbols ==="
-    COMMAND nm -gD $<TARGET_FILE:lib_a> | grep -c nvshmem || true
-    COMMAND echo "  (should be 0 or very few exported nvshmem symbols)"
+    COMMAND echo "=== lib_a.so: total dynamic symbols containing 'nvshmem' ==="
+    COMMAND sh -c "nm -gD $<TARGET_FILE:lib_a> | grep -c nvshmem || echo 0"
+    COMMAND echo "  (MUST be 0 with version script)"
     COMMAND echo ""
-    COMMAND echo "=== lib_b.so NVSHMEM symbols ==="
-    COMMAND nm -gD $<TARGET_FILE:lib_b> | grep -c nvshmem || true
-    COMMAND echo "  (should be 0 or very few exported nvshmem symbols)"
+    COMMAND echo "=== lib_b.so: total dynamic symbols containing 'nvshmem' ==="
+    COMMAND sh -c "nm -gD $<TARGET_FILE:lib_b> | grep -c nvshmem || echo 0"
+    COMMAND echo "  (MUST be 0 with version script)"
+    COMMAND echo ""
+    COMMAND echo "=== lib_a.so: total dynamic symbols containing 'ibrc_mutex' ==="
+    COMMAND sh -c "nm -gD $<TARGET_FILE:lib_a> | grep -c ibrc_mutex || echo 0"
+    COMMAND echo "  (MUST be 0 — this was the root cause of EBUSY)"
     COMMAND echo ""
     COMMAND echo "=== lib_a.so exported API ==="
-    COMMAND nm -gD $<TARGET_FILE:lib_a> | grep " T lib_a"
+    COMMAND sh -c "nm -gD $<TARGET_FILE:lib_a> | grep ' T ' || true"
     COMMAND echo ""
     COMMAND echo "=== lib_b.so exported API ==="
-    COMMAND nm -gD $<TARGET_FILE:lib_b> | grep " T lib_b"
+    COMMAND sh -c "nm -gD $<TARGET_FILE:lib_b> | grep ' T ' || true"
     DEPENDS lib_a lib_b
     COMMENT "Verifying NVSHMEM symbol isolation in lib_a.so and lib_b.so"
 )

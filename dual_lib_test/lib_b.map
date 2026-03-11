@@ -1,0 +1,10 @@
+/* Only export lib_b API functions, hide everything else */
+{
+    global:
+        lib_b_init;
+        lib_b_ring_test;
+        lib_b_query;
+        lib_b_finalize;
+    local:
+        *;
+};
