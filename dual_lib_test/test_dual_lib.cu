@@ -10,15 +10,20 @@
  *   lib_b.so (DeepEP-like)   ─── libnvshmem.a ──┘
  *
  * 每个 .so 有独立的 NVSHMEM 全局变量（nvshmemi_boot_handle 等），
- * 通过 -Bsymbolic + --exclude-libs,ALL 确保符号不交叉解析。
+ * 通过 version-script + -Bsymbolic + --exclude-libs,ALL 确保符号不交叉解析。
  * 这模拟了 Python 以 RTLD_LOCAL 分别加载 libpaddle.so 和 libflashmaskv2.so。
  *
  * 测试场景（16 PE = 2 node × 8 GPU）：
- *   Test 1: lib_a init — per-node 8-PE worlds（2 个 world）
- *   Test 2: lib_b init — per-group 4-PE worlds（4 个 world），lib_a 保持 active
+ *   lib_a: stride=8 跨节点 2-PE worlds（8 个 world）
+ *          group 0: [0,8], group 1: [1,9], ..., group 7: [7,15]
+ *   lib_b: per-group 4-PE worlds（4 个 world）
+ *          group 0: [0,1,2,3], group 1: [4,5,6,7], ...
+ *
+ *   Test 1: lib_a init — 8 个跨节点 2-PE worlds
+ *   Test 2: lib_b init — 4 个 4-PE worlds，lib_a 保持 active
  *   Test 3: 同时验证两个 lib 的通信
  *   Test 4: lib_b finalize，验证 lib_a 不受影响
- *   Test 5: lib_b reinit（同配置），验证 bootstrap lock 下的 reinit 正确性
+ *   Test 5: lib_b reinit（同配置），验证 finalize+reinit 正确性
  *   Test 6: 全部清理
  *
  * 运行方式：
@@ -28,6 +33,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <pthread.h>
 #include <mpi.h>
 #include <cuda_runtime.h>
 #include "lib_a.h"
@@ -81,6 +87,7 @@ int main(int argc, char *argv[]) {
 
     int gpus_per_node = num_devices;
     int lib_b_group_size = 4;
+    int lib_a_group_size = mpi_size / gpus_per_node;  // stride 分组: 每组 PE 数 = num_nodes
 
     // 最低要求：8 PE（1 node），推荐 16 PE（2 node）
     if (mpi_size < 8) {
@@ -105,10 +112,22 @@ int main(int argc, char *argv[]) {
         printf("==================================================\n");
         printf("  MPI size:        %d\n", mpi_size);
         printf("  GPUs per node:   %d\n", gpus_per_node);
-        printf("  lib_a config:    per-node %d-PE worlds\n", gpus_per_node);
-        printf("  lib_b config:    per-group %d-PE worlds\n", lib_b_group_size);
-        printf("  Total worlds:    lib_a=%d, lib_b=%d\n",
-               mpi_size / gpus_per_node, mpi_size / lib_b_group_size);
+        printf("  lib_a config:    stride=%d, %d-PE worlds (%d groups)\n",
+               gpus_per_node, lib_a_group_size, gpus_per_node);
+        printf("  lib_a groups:    ");
+        for (int g = 0; g < gpus_per_node && g < 8; g++) {
+            printf("[");
+            for (int i = 0; i < lib_a_group_size; i++) {
+                if (i > 0) printf(",");
+                printf("%d", g + i * gpus_per_node);
+            }
+            printf("]");
+            if (g + 1 < gpus_per_node) printf(", ");
+        }
+        if (gpus_per_node > 8) printf(", ...");
+        printf("\n");
+        printf("  lib_b config:    per-group %d-PE worlds (%d groups)\n",
+               lib_b_group_size, mpi_size / lib_b_group_size);
         printf("==================================================\n");
         fflush(stdout);
     }
@@ -116,17 +135,17 @@ int main(int argc, char *argv[]) {
 
     int rc;
 
-    // ===== Test 1: lib_a init (FlashMask-like, per-node worlds) =====
-    print_header(mpi_rank, "Test 1: lib_a init (per-node worlds)");
+    // ===== Test 1: lib_a init (FlashMask-like, stride cross-node worlds) =====
+    print_header(mpi_rank, "Test 1: lib_a init (stride cross-node worlds)");
 
     rc = lib_a_init(mpi_rank, mpi_size, gpus_per_node, MPI_COMM_WORLD);
     check_result(mpi_rank, rc, "lib_a", "init");
 
     int a_pe, a_npes;
     lib_a_query(&a_pe, &a_npes);
-    if (a_npes != gpus_per_node) {
+    if (a_npes != lib_a_group_size) {
         printf("[Rank %d] ERROR: lib_a n_pes=%d, expected %d\n",
-               mpi_rank, a_npes, gpus_per_node);
+               mpi_rank, a_npes, lib_a_group_size);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
 
@@ -163,14 +182,55 @@ int main(int argc, char *argv[]) {
     check_result(mpi_rank, rc, "lib_b", "ring_test");
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
 
-    // ===== Test 3: 同时验证两个 lib 的通信 =====
-    print_header(mpi_rank, "Test 3: Both libs ring test simultaneously");
+    // ===== Test 3: 两个线程并行验证两个 lib 的通信 =====
+    print_header(mpi_rank, "Test 3: Both libs ring test in parallel (threaded)");
 
-    rc = lib_a_ring_test(mpi_rank);
-    check_result(mpi_rank, rc, "lib_a", "ring_test (while lib_b active)");
+    static const int PARALLEL_RING_ITERS = 10;
 
-    rc = lib_b_ring_test(mpi_rank);
-    check_result(mpi_rank, rc, "lib_b", "ring_test (while lib_a active)");
+    struct thread_arg {
+        int mpi_rank;
+        int iters;
+        int rc;  // 0 = success, -1 = failure
+    };
+
+    auto thread_a_fn = [](void *arg) -> void * {
+        auto *ta = static_cast<thread_arg *>(arg);
+        for (int i = 0; i < ta->iters; i++) {
+            int r = lib_a_ring_test(ta->mpi_rank);
+            if (r != 0) { ta->rc = r; return nullptr; }
+        }
+        ta->rc = 0;
+        return nullptr;
+    };
+
+    auto thread_b_fn = [](void *arg) -> void * {
+        auto *ta = static_cast<thread_arg *>(arg);
+        for (int i = 0; i < ta->iters; i++) {
+            int r = lib_b_ring_test(ta->mpi_rank);
+            if (r != 0) { ta->rc = r; return nullptr; }
+        }
+        ta->rc = 0;
+        return nullptr;
+    };
+
+    thread_arg arg_a = { mpi_rank, PARALLEL_RING_ITERS, -1 };
+    thread_arg arg_b = { mpi_rank, PARALLEL_RING_ITERS, -1 };
+
+    pthread_t tid_a, tid_b;
+    pthread_create(&tid_a, nullptr, thread_a_fn, &arg_a);
+    pthread_create(&tid_b, nullptr, thread_b_fn, &arg_b);
+    pthread_join(tid_a, nullptr);
+    pthread_join(tid_b, nullptr);
+
+    {
+        char desc_a[128], desc_b[128];
+        snprintf(desc_a, sizeof(desc_a),
+                 "ring_test x%d parallel (while lib_b active)", PARALLEL_RING_ITERS);
+        snprintf(desc_b, sizeof(desc_b),
+                 "ring_test x%d parallel (while lib_a active)", PARALLEL_RING_ITERS);
+        check_result(mpi_rank, arg_a.rc, "lib_a", desc_a);
+        check_result(mpi_rank, arg_b.rc, "lib_b", desc_b);
+    }
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
 
     // ===== Test 4: lib_b finalize, verify lib_a unaffected =====
@@ -182,7 +242,7 @@ int main(int argc, char *argv[]) {
 
     // lib_a 应该完全不受 lib_b finalize 的影响
     lib_a_query(&a_pe, &a_npes);
-    if (a_npes != gpus_per_node) {
+    if (a_npes != lib_a_group_size) {
         printf("[Rank %d] ERROR: lib_a n_pes changed to %d after lib_b finalize!\n",
                mpi_rank, a_npes);
         MPI_Abort(MPI_COMM_WORLD, 1);
@@ -232,10 +292,11 @@ int main(int argc, char *argv[]) {
         printf("==================================================\n");
         printf("  Verified:\n");
         printf("  - Two .so files with independent NVSHMEM singletons\n");
-        printf("  - Different world sizes coexist (lib_a=%d-PE, lib_b=%d-PE)\n",
-               gpus_per_node, lib_b_group_size);
+        printf("  - Different world sizes coexist (lib_a=%d-PE stride=%d, lib_b=%d-PE)\n",
+               lib_a_group_size, gpus_per_node, lib_b_group_size);
+        printf("  - lib_a uses cross-node groups (simulates FlashMask CP group)\n");
         printf("  - lib_b finalize does not affect lib_a\n");
-        printf("  - lib_b reinit works with bootstrap lock\n");
+        printf("  - lib_b reinit works correctly\n");
         printf("  - Simulates FlashMask + DeepEP coexistence in Paddle\n");
         printf("==================================================\n");
         fflush(stdout);

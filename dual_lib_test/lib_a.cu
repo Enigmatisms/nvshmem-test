@@ -3,6 +3,10 @@
  *
  * 编译为独立 .so，内部静态链接 libnvshmem.a。
  * 所有 NVSHMEM 全局变量（nvshmemi_boot_handle 等）属于本 .so 的 BSS/data 段。
+ *
+ * 分组策略：stride=gpus_per_node 的跨节点分组
+ *   16 PE, 8 GPU/node → 8 groups × 2 PEs: [0,8], [1,9], ..., [7,15]
+ *   模拟 FlashMask CP group 的跨节点通信拓扑。
  */
 
 #include "lib_a.h"
@@ -14,10 +18,11 @@
 #include <nvshmemx.h>
 
 // ===== 库内部状态（static，不跨 .so 共享）=====
-static MPI_Comm s_node_comm = MPI_COMM_NULL;
-static int s_node_rank = -1;
-static int s_node_size = -1;
-static int s_mpi_rank  = -1;
+static MPI_Comm s_group_comm = MPI_COMM_NULL;
+static int s_group_rank = -1;
+static int s_group_size = -1;
+static int s_group_id   = -1;
+static int s_mpi_rank   = -1;
 static bool s_initialized = false;
 
 // ===== Device kernel（在本 .so 的 device module 中）=====
@@ -31,31 +36,32 @@ extern "C" int lib_a_init(int mpi_rank, int mpi_size,
                           int gpus_per_node, MPI_Comm world_comm) {
     s_mpi_rank = mpi_rank;
 
-    // 按 node 切分 communicator
-    int node_id = mpi_rank / gpus_per_node;
-    int rc = MPI_Comm_split(world_comm, node_id, mpi_rank, &s_node_comm);
+    // stride 分组：color = rank % gpus_per_node
+    // 16 PE, gpus_per_node=8 → group 0: [0,8], group 1: [1,9], ..., group 7: [7,15]
+    s_group_id = mpi_rank % gpus_per_node;
+    int rc = MPI_Comm_split(world_comm, s_group_id, mpi_rank, &s_group_comm);
     if (rc != MPI_SUCCESS) return -1;
 
-    MPI_Comm_rank(s_node_comm, &s_node_rank);
-    MPI_Comm_size(s_node_comm, &s_node_size);
+    MPI_Comm_rank(s_group_comm, &s_group_rank);
+    MPI_Comm_size(s_group_comm, &s_group_size);
 
-    // 在 node communicator 内生成并广播 UID
+    // 在 group communicator 内生成并广播 UID
     nvshmemx_uniqueid_t uid;
     memset(&uid, 0, sizeof(uid));
-    if (s_node_rank == 0) nvshmemx_get_uniqueid(&uid);
-    MPI_Bcast(&uid, sizeof(uid), MPI_BYTE, 0, s_node_comm);
+    if (s_group_rank == 0) nvshmemx_get_uniqueid(&uid);
+    MPI_Bcast(&uid, sizeof(uid), MPI_BYTE, 0, s_group_comm);
 
     // 初始化 NVSHMEM
     nvshmemx_init_attr_t attr = NVSHMEMX_INIT_ATTR_INITIALIZER;
-    nvshmemx_set_attr_uniqueid_args(s_node_rank, s_node_size, &uid, &attr);
+    nvshmemx_set_attr_uniqueid_args(s_group_rank, s_group_size, &uid, &attr);
     nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr);
 
     s_initialized = true;
 
-    printf("[lib_a][Rank %d] init OK: node_id=%d, node_rank=%d, "
-           "nvshmem my_pe=%d, n_pes=%d\n",
-           mpi_rank, node_id, s_node_rank,
-           nvshmem_my_pe(), nvshmem_n_pes());
+    printf("[lib_a][Rank %d] init OK: group_id=%d (stride=%d), group_rank=%d, "
+           "group_size=%d, nvshmem my_pe=%d, n_pes=%d\n",
+           mpi_rank, s_group_id, gpus_per_node, s_group_rank,
+           s_group_size, nvshmem_my_pe(), nvshmem_n_pes());
     fflush(stdout);
     return 0;
 }
@@ -123,9 +129,9 @@ extern "C" int lib_a_finalize(void) {
 
     nvshmem_finalize();
 
-    if (s_node_comm != MPI_COMM_NULL) {
-        MPI_Comm_free(&s_node_comm);
-        s_node_comm = MPI_COMM_NULL;
+    if (s_group_comm != MPI_COMM_NULL) {
+        MPI_Comm_free(&s_group_comm);
+        s_group_comm = MPI_COMM_NULL;
     }
     s_initialized = false;
 
