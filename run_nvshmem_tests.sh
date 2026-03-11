@@ -93,9 +93,17 @@ run_test() {
 
 # ==================== 执行 ====================
 
+# --- 正向功能测试（应该全部 PASS）---
 run_test "test_multi_init"             "$BUILD_DIR/test_multi_init"             "$TOTAL_NP"
 run_test "test_team_buffer_visibility" "$BUILD_DIR/test_team_buffer_visibility" "$TOTAL_NP"
 run_test "test_bootstrap_lock"         "$BUILD_DIR/test_bootstrap_lock"         "$TOTAL_NP"
+
+# --- 多 node team 通信测试（需要 >=2 机 16 PE 才能跑满，单机 8 PE 部分测试会 SKIP）---
+run_test "test_multinode_team_comm"    "$BUILD_DIR/test_multinode_team_comm"    "$TOTAL_NP"
+
+# --- 预期错误测试（Test3/4/5 会故意触发错误，可能 crash）---
+# 放在最后，因为 OOB PE access 可能导致 MPI abort
+run_test "test_expand_failure"         "$BUILD_DIR/test_expand_failure"         "$TOTAL_NP"
 
 echo ""
 echo "========== ALL DONE =========="

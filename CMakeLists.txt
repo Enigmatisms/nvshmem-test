@@ -170,6 +170,32 @@ set_target_properties(test_bootstrap_lock PROPERTIES
 )
 
 # ============================================================
+# Test 4: test_expand_failure (预期错误测试)
+# ============================================================
+add_executable(test_expand_failure test_expand_failure.cu)
+target_include_directories(test_expand_failure PRIVATE ${NVSHMEM_INCLUDE_DIR} ${MPI_CXX_INCLUDE_DIRS})
+target_compile_options(test_expand_failure PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${COMMON_CUDA_FLAGS}>)
+target_link_libraries(test_expand_failure PRIVATE ${COMMON_LINK_LIBS})
+set_target_properties(test_expand_failure PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    CUDA_ARCHITECTURES ${GPU_ARCH}
+)
+
+# ============================================================
+# Test 5: test_multinode_team_comm (多 node team 通信测试)
+# ============================================================
+add_executable(test_multinode_team_comm test_multinode_team_comm.cu)
+target_include_directories(test_multinode_team_comm PRIVATE ${NVSHMEM_INCLUDE_DIR} ${MPI_CXX_INCLUDE_DIRS})
+target_compile_options(test_multinode_team_comm PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${COMMON_CUDA_FLAGS}>)
+target_link_libraries(test_multinode_team_comm PRIVATE ${COMMON_LINK_LIBS})
+set_target_properties(test_multinode_team_comm PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    CUDA_ARCHITECTURES ${GPU_ARCH}
+)
+
+# ============================================================
 # 运行目标（便捷）
 # ============================================================
 set(NP "4" CACHE STRING "Number of MPI processes for test runs")
@@ -192,4 +218,16 @@ add_custom_target(run_test3
     COMMENT "Running test_bootstrap_lock with 8 processes"
 )
 
-add_custom_target(run_all DEPENDS run_test1 run_test2 run_test3)
+add_custom_target(run_test4
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 8 $<TARGET_FILE:test_expand_failure>
+    DEPENDS test_expand_failure
+    COMMENT "Running test_expand_failure with 8 processes"
+)
+
+add_custom_target(run_test5
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 16 $<TARGET_FILE:test_multinode_team_comm>
+    DEPENDS test_multinode_team_comm
+    COMMENT "Running test_multinode_team_comm with 16 processes"
+)
+
+add_custom_target(run_all DEPENDS run_test1 run_test2 run_test3 run_test4 run_test5)
