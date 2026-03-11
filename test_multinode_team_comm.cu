@@ -13,6 +13,8 @@
  *   Test4: 2 个按节点划分的子组（每组 8 PE），组内 all-to-all
  *          组 0: PE {0,1,2,3,4,5,6,7}  组 1: PE {8,9,10,11,12,13,14,15}
  *   Test5: 混合通信 — team 内 all-to-all + team 间跨组 put
+ *   Test6: 多 team 共存 — 同一 init 下同时创建 stride-4 team 和 node-local team，
+ *          两套 team 各自做组内 all-to-all，共享同一块 sym buffer，不 finalize
  *
  * 启动方式：
  *   mpirun -np 16 ./test_multinode_team_comm        # 2 机 x 8 GPU
@@ -376,6 +378,154 @@ void test_mixed_intra_inter_team(int mype, int npes, int mpi_rank) {
     TEST_PASS(mpi_rank, test_name);
 }
 
+// ===== 测试 6: 多 team 共存 — 不 finalize，同时持有两种 team =====
+//
+//  在同一个 16-PE world 上，同时创建两套不同拓扑的 team：
+//
+//  Team A (stride-4, 跨节点):        Team B (node-local, 同节点):
+//    A0: {0, 4, 8, 12}                B0: {0, 1, 2, 3, 4, 5, 6, 7}
+//    A1: {1, 5, 9, 13}                B1: {8, 9, 10, 11, 12, 13, 14, 15}
+//    A2: {2, 6, 10, 14}
+//    A3: {3, 7, 11, 15}
+//
+//  每个 PE 同时属于一个 Team A 和一个 Team B。
+//  用同一块 sym buffer 的不同区域分别做两套 all-to-all，
+//  验证两套 team 的通信互不干扰。
+//
+void test_dual_team_coexist(int mype, int npes, int mpi_rank) {
+    const char* test_name = "Test6: Dual Team Coexistence (stride-4 + node-local)";
+    TEST_PRINT(mpi_rank, "--- %s ---", test_name);
+
+    if (npes < 16) {
+        TEST_PRINT(mpi_rank, "  SKIP: Need 16 PEs (have %d).", npes);
+        TEST_PASS(mpi_rank, test_name);
+        return;
+    }
+
+    int gpus_per_node = 8;
+
+    // ---- 创建 Team A: stride-4 (跨节点) ----
+    nvshmem_team_t team_a;
+    nvshmem_team_config_t cfg_a = {};
+    int a_group_id = mype % 4;
+    int a_start = a_group_id;
+    int a_stride = 4;
+    int a_size = npes / 4;  // 4
+
+    int ret = nvshmem_team_split_strided(
+        NVSHMEM_TEAM_WORLD, a_start, a_stride, a_size, &cfg_a, 0, &team_a);
+    if (ret != 0) TEST_FAIL(mpi_rank, test_name, "Team A (stride-4) split failed");
+
+    int a_mype = nvshmem_team_my_pe(team_a);
+    int a_npes = nvshmem_team_n_pes(team_a);
+
+    // ---- 创建 Team B: node-local (同节点) ----
+    nvshmem_team_t team_b;
+    nvshmem_team_config_t cfg_b = {};
+    int b_node_id = mype / gpus_per_node;
+    int b_start = b_node_id * gpus_per_node;
+    int b_stride = 1;
+    int b_size = gpus_per_node;
+    if (b_start + b_size > npes) b_size = npes - b_start;
+
+    ret = nvshmem_team_split_strided(
+        NVSHMEM_TEAM_WORLD, b_start, b_stride, b_size, &cfg_b, 0, &team_b);
+    if (ret != 0) TEST_FAIL(mpi_rank, test_name, "Team B (node-local) split failed");
+
+    int b_mype = nvshmem_team_my_pe(team_b);
+    int b_npes = nvshmem_team_n_pes(team_b);
+
+    TEST_PRINT(mpi_rank,
+        "  PE %d: Team A (stride-4 group %d): team_pe=%d/%d | Team B (node %d): team_pe=%d/%d",
+        mype, a_group_id, a_mype, a_npes, b_node_id, b_mype, b_npes);
+
+    // ---- 构建两套 world PE 列表 ----
+    int *a_peers = (int*)malloc(sizeof(int) * a_npes);
+    for (int i = 0; i < a_npes; i++)
+        a_peers[i] = nvshmem_team_translate_pe(team_a, i, NVSHMEM_TEAM_WORLD);
+
+    int *b_peers = (int*)malloc(sizeof(int) * b_npes);
+    for (int i = 0; i < b_npes; i++)
+        b_peers[i] = nvshmem_team_translate_pe(team_b, i, NVSHMEM_TEAM_WORLD);
+
+    // ---- 分配 sym buffer ----
+    // Layout: [0..a_npes-1] for Team A, [a_npes..a_npes+b_npes-1] for Team B
+    int total_slots = a_npes + b_npes;
+    int *sym_buf = (int*)nvshmem_malloc(sizeof(int) * total_slots);
+    if (!sym_buf) TEST_FAIL(mpi_rank, test_name, "nvshmem_malloc failed");
+    CUDA_CHECK(cudaMemset(sym_buf, 0, sizeof(int) * total_slots));
+    nvshmem_barrier_all();
+
+    // ---- Phase A: Team A 组内 all-to-all (slot 0..a_npes-1) ----
+    // 每个 PE 向 Team A 中所有成员的 buf[a_mype] 写入 (mype*1000 + target)
+    do_alltoall_put(sym_buf, mype, a_mype, a_peers, a_npes, test_name, mpi_rank);
+
+    // ---- Phase B: Team B 组内 all-to-all (slot a_npes..a_npes+b_npes-1) ----
+    // 注意 offset: Team B 用 sym_buf + a_npes 开始的区域
+    for (int i = 0; i < b_npes; i++) {
+        int target_pe = b_peers[i];
+        int value = mype * 2000 + target_pe;  // 用 2000 系数区分 Team A/B
+        put_at_offset_kernel<<<1, 1>>>(sym_buf, a_npes + b_mype, value, target_pe);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    // ---- 同步: 先 team sync 各自的 team，再全局 barrier ----
+    nvshmem_team_sync(team_a);
+    nvshmem_team_sync(team_b);
+    nvshmem_barrier_all();
+
+    // ---- 验证 Team A 结果 ----
+    int *host_buf = (int*)malloc(sizeof(int) * total_slots);
+    CUDA_CHECK(cudaMemcpy(host_buf, sym_buf, sizeof(int) * total_slots, cudaMemcpyDeviceToHost));
+
+    int errors = 0;
+    for (int i = 0; i < a_npes; i++) {
+        int expected = a_peers[i] * 1000 + mype;
+        if (host_buf[i] != expected) {
+            TEST_PRINT(mpi_rank,
+                "  Team A MISMATCH: PE %d slot[%d] = %d, expected %d (from PE %d)",
+                mype, i, host_buf[i], expected, a_peers[i]);
+            errors++;
+        }
+    }
+    if (errors == 0) {
+        TEST_PRINT(mpi_rank, "  Team A (stride-4 group %d) all-to-all: OK", a_group_id);
+    }
+
+    // ---- 验证 Team B 结果 ----
+    for (int i = 0; i < b_npes; i++) {
+        int expected = b_peers[i] * 2000 + mype;
+        if (host_buf[a_npes + i] != expected) {
+            TEST_PRINT(mpi_rank,
+                "  Team B MISMATCH: PE %d slot[%d] = %d, expected %d (from PE %d)",
+                mype, a_npes + i, host_buf[a_npes + i], expected, b_peers[i]);
+            errors++;
+        }
+    }
+    if (errors == 0) {
+        TEST_PRINT(mpi_rank, "  Team B (node %d) all-to-all: OK", b_node_id);
+    }
+
+    if (errors > 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%d total mismatches across both teams", errors);
+        TEST_FAIL(mpi_rank, test_name, msg);
+    }
+
+    // ---- 清理 ----
+    free(host_buf);
+    free(a_peers);
+    free(b_peers);
+    nvshmem_free(sym_buf);
+    nvshmem_team_destroy(team_a);
+    nvshmem_team_destroy(team_b);
+    nvshmem_barrier_all();
+
+    TEST_PRINT(mpi_rank, "  CONFIRMED: Two teams (stride-4 + node-local) coexist on same init.");
+    TEST_PRINT(mpi_rank, "  No finalize needed. Both team all-to-all verified independently.");
+    TEST_PASS(mpi_rank, test_name);
+}
+
 // ===== main =====
 int main(int argc, char *argv[]) {
     int mpi_rank, mpi_size;
@@ -422,6 +572,10 @@ int main(int argc, char *argv[]) {
 
     // Test5: 混合 team 内 + team 间通信
     test_mixed_intra_inter_team(mype, npes, mpi_rank);
+    MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
+
+    // Test6: 两种 team 共存（stride-4 + node-local），不 finalize，同一块 buffer
+    test_dual_team_coexist(mype, npes, mpi_rank);
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
 
     if (mype == 0) {

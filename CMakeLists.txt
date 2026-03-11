@@ -219,9 +219,9 @@ add_custom_target(run_test3
 )
 
 add_custom_target(run_test4
-    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 8 $<TARGET_FILE:test_expand_failure>
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 16 $<TARGET_FILE:test_expand_failure>
     DEPENDS test_expand_failure
-    COMMENT "Running test_expand_failure with 8 processes"
+    COMMENT "Running test_expand_failure with 16 processes (2 nodes)"
 )
 
 add_custom_target(run_test5

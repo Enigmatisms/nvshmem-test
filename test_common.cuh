@@ -64,6 +64,13 @@ static inline void get_and_bcast_uid(int mpi_rank, nvshmemx_uniqueid_t *uid) {
     MPI_CHECK(MPI_Bcast(uid, sizeof(*uid), MPI_BYTE, 0, MPI_COMM_WORLD));
 }
 
+// 在指定 MPI communicator 内生成并广播 UID（rank 0 生成，其余 Bcast）
+static inline void get_and_bcast_uid_comm(int comm_rank, nvshmemx_uniqueid_t *uid, MPI_Comm comm) {
+    memset(uid, 0, sizeof(*uid));
+    if (comm_rank == 0) nvshmemx_get_uniqueid(uid);
+    MPI_CHECK(MPI_Bcast(uid, sizeof(*uid), MPI_BYTE, 0, comm));
+}
+
 // 标准 MPI + CUDA 初始化，返回 mpi_rank, mpi_size
 static inline void test_init_mpi_cuda(int *argc, char ***argv,
                                       int *mpi_rank, int *mpi_size) {

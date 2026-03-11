@@ -101,9 +101,14 @@ run_test "test_bootstrap_lock"         "$BUILD_DIR/test_bootstrap_lock"         
 # --- 多 node team 通信测试（需要 >=2 机 16 PE 才能跑满，单机 8 PE 部分测试会 SKIP）---
 run_test "test_multinode_team_comm"    "$BUILD_DIR/test_multinode_team_comm"    "$TOTAL_NP"
 
-# --- 预期错误测试（Test3/4/5 会故意触发错误，可能 crash）---
+# --- Bootstrap 锁定测试（需要 2 机 16 PE，Test4 会越界写入，可能 crash）---
 # 放在最后，因为 OOB PE access 可能导致 MPI abort
-run_test "test_expand_failure"         "$BUILD_DIR/test_expand_failure"         "$TOTAL_NP"
+if [[ $TOTAL_NP -ge 16 ]]; then
+    run_test "test_expand_failure"     "$BUILD_DIR/test_expand_failure"         "$TOTAL_NP"
+else
+    echo ""
+    echo "  SKIP: test_expand_failure (requires >= 16 PEs / 2 nodes, got ${TOTAL_NP})"
+fi
 
 echo ""
 echo "========== ALL DONE =========="
