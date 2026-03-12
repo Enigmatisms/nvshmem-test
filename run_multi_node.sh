@@ -10,8 +10,8 @@ set -euo pipefail
 
 # ==================== 配置区 ====================
 
-START_RANK=4
-END_RANK=6
+START_RANK=2
+END_RANK=4
 GPU_PER_NODE=8
 
 TEST_DIR="/root/paddlejob/share-storage/gpfs/system-public/heqianyue/test_shmem/nvshmem_tests"
@@ -64,7 +64,7 @@ unset OMPI_MCA_orte_default_hostfile 2>/dev/null || true
 
 echo "=== Host: ${HOST_LIST}, NP=${TOTAL_NP} ==="
 
-# export NVSHMEM_DEBUG=TRACE
+# export NVSHMEM_DEBUG=DEBUG
 
 # ==================== 运行 + 拆日志 ====================
 
@@ -97,17 +97,20 @@ run_test() {
 # 需要 >= 8 PE，lib_a 用 per-node world，lib_b 用 4-PE world
 DUAL_LIB_BIN="$BUILD_DIR/dual_lib_test/test_dual_lib"
 DUAL_LIB_DIR="$BUILD_DIR/dual_lib_test"
+
+DLOPEN_BIN="$BUILD_DIR/dual_lib_test/test_dlopen"
 if [[ -f "$DUAL_LIB_BIN" ]]; then
     # 确保运行时能找到 lib_a.so / lib_b.so
     export LD_LIBRARY_PATH="${DUAL_LIB_DIR}:${LD_LIBRARY_PATH:-}"
-    run_test "test_dual_lib" "$DUAL_LIB_BIN" "$TOTAL_NP"
+    # run_test "test_dual_lib" "$DUAL_LIB_BIN" "$TOTAL_NP"
+    run_test "test_dlopen" "$DLOPEN_BIN" "$TOTAL_NP"
 else
     echo ""
     echo "  SKIP: test_dual_lib (binary not found at $DUAL_LIB_BIN)"
 fi
 
-run_test "test_multinode_team_comm"    "$BUILD_DIR/test_multinode_team_comm"    "$TOTAL_NP"
-run_test "test_expand_failure"     "$BUILD_DIR/test_expand_failure"         "$TOTAL_NP"
+# run_test "test_multinode_team_comm"    "$BUILD_DIR/test_multinode_team_comm"    "$TOTAL_NP"
+# run_test "test_expand_failure"     "$BUILD_DIR/test_expand_failure"         "$TOTAL_NP"
 
 echo ""
 echo "========== ALL DONE =========="

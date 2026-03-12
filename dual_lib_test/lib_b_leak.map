@@ -1,0 +1,22 @@
+/* LEAK mode: deliberately export nvshmem symbols to simulate production leakage.
+ * Keep CUDA internals LOCAL to avoid fatbin registration crash during dlopen.
+ *
+ * CRITICAL: CUDA __constant__ device variable host shadows must stay LOCAL.
+ * See lib_a_leak.map for detailed explanation.
+ *
+ * GNU ld rule: exact names in local: override wildcards in global:.
+ */
+{
+    global:
+        lib_b_*;
+        nvshmem*;
+        nvshmemi_*;
+    local:
+        /* CUDA device variable host shadows — must be per-.so */
+        nvshmemi_device_state_d;
+        nvshmemi_device_lib_version;
+        nvshmemi_device_lib_version_d;
+        nvshmemi_device_only_state;
+        nvshmemi_get_mem_handle;
+        *;
+};

@@ -1,0 +1,28 @@
+/* LEAK mode: deliberately export nvshmem symbols to simulate production leakage.
+ * Keep CUDA internals LOCAL to avoid fatbin registration crash during dlopen.
+ *
+ * CRITICAL: CUDA __constant__ device variable host shadows must stay LOCAL.
+ * When two .so files dlopen with RTLD_GLOBAL, if nvshmemi_device_state_d is GLOBAL,
+ * both modules' __cudaRegisterVar register with the SAME host shadow address.
+ * cudaGetSymbolAddress then returns the WRONG module's device pointer,
+ * causing nvshmemi_update_device_state() to write to the wrong device memory.
+ * Result: the real .so's device state is never initialized → barrier crash.
+ *
+ * GNU ld rule: exact names in local: override wildcards in global:.
+ */
+{
+    global:
+        lib_a_*;
+        nvshmem*;
+        nvshmemi_*;
+    local:
+        /* CUDA device variable host shadows — must be per-.so for correct
+         * cudaGetSymbolAddress / __cudaRegisterVar module isolation */
+        nvshmemi_device_state_d;
+        nvshmemi_device_lib_version;
+        nvshmemi_device_lib_version_d;
+        nvshmemi_device_only_state;
+        /* Device lib callback — each .so must use its own to return correct device ptr */
+        nvshmemi_get_mem_handle;
+        *;
+};

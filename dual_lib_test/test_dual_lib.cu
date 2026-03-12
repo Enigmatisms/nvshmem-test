@@ -37,6 +37,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <pthread.h>
 #include <thread>
 #include <mpi.h>
@@ -160,7 +161,16 @@ int main(int argc, char *argv[]) {
 
     int gpus_per_node = num_devices;
     int lib_b_group_size = 4;
-    int lib_a_group_size = mpi_size / gpus_per_node;  // stride 分组: 每组 PE 数 = num_nodes
+
+    // lib_a 模式选择：LIB_A_MODE=full 启用全量 PE 大组，否则默认 stride
+    int lib_a_mode = LIB_A_MODE_STRIDE;
+    const char *mode_env = getenv("LIB_A_MODE");
+    if (mode_env && strcmp(mode_env, "full") == 0) {
+        lib_a_mode = LIB_A_MODE_FULL;
+    }
+    int lib_a_group_size = (lib_a_mode == LIB_A_MODE_FULL)
+                            ? mpi_size
+                            : mpi_size / gpus_per_node;  // stride 分组: 每组 PE 数 = num_nodes
 
     // 最低要求：8 PE（1 node），推荐 16 PE（2 node）
     if (mpi_size < 8) {
@@ -172,6 +182,7 @@ int main(int argc, char *argv[]) {
         MPI_Finalize();
         return 1;
     }
+    printf("Starting...\n");
 
     // group_size 必须能整除 mpi_size
     if (mpi_size % lib_b_group_size != 0) {
@@ -180,25 +191,38 @@ int main(int argc, char *argv[]) {
     }
 
     if (mpi_rank == 0) {
+        const char *mode_str = (lib_a_mode == LIB_A_MODE_FULL) ? "FULL" : "STRIDE";
         printf("==================================================\n");
         printf("  Dual-Library NVSHMEM Coexistence Test\n");
         printf("==================================================\n");
         printf("  MPI size:        %d\n", mpi_size);
         printf("  GPUs per node:   %d\n", gpus_per_node);
-        printf("  lib_a config:    stride=%d, %d-PE worlds (%d groups)\n",
-               gpus_per_node, lib_a_group_size, gpus_per_node);
-        printf("  lib_a groups:    ");
-        for (int g = 0; g < gpus_per_node && g < 8; g++) {
-            printf("[");
-            for (int i = 0; i < lib_a_group_size; i++) {
+        printf("  lib_a mode:      %s\n", mode_str);
+        if (lib_a_mode == LIB_A_MODE_FULL) {
+            printf("  lib_a config:    1 group × %d PEs (all PEs)\n", mpi_size);
+            printf("  lib_a groups:    [");
+            for (int i = 0; i < mpi_size && i < 16; i++) {
                 if (i > 0) printf(",");
-                printf("%d", g + i * gpus_per_node);
+                printf("%d", i);
             }
-            printf("]");
-            if (g + 1 < gpus_per_node) printf(", ");
+            if (mpi_size > 16) printf(",...");
+            printf("]\n");
+        } else {
+            printf("  lib_a config:    stride=%d, %d-PE worlds (%d groups)\n",
+                   gpus_per_node, lib_a_group_size, gpus_per_node);
+            printf("  lib_a groups:    ");
+            for (int g = 0; g < gpus_per_node && g < 8; g++) {
+                printf("[");
+                for (int i = 0; i < lib_a_group_size; i++) {
+                    if (i > 0) printf(",");
+                    printf("%d", g + i * gpus_per_node);
+                }
+                printf("]");
+                if (g + 1 < gpus_per_node) printf(", ");
+            }
+            if (gpus_per_node > 8) printf(", ...");
+            printf("\n");
         }
-        if (gpus_per_node > 8) printf(", ...");
-        printf("\n");
         printf("  lib_b config:    per-group %d-PE worlds (%d groups)\n",
                lib_b_group_size, mpi_size / lib_b_group_size);
         printf("==================================================\n");
@@ -208,10 +232,13 @@ int main(int argc, char *argv[]) {
 
     int rc;
 
-    // ===== Test 1: lib_a init (FlashMask-like, stride cross-node worlds) =====
-    print_header(mpi_rank, "Test 1: lib_a init (stride cross-node worlds)");
+    // ===== Test 1: lib_a init (FlashMask-like, stride or full worlds) =====
+    const char *t1_desc = (lib_a_mode == LIB_A_MODE_FULL)
+                          ? "Test 1: lib_a init (FULL — all PEs in one world)"
+                          : "Test 1: lib_a init (STRIDE — cross-node worlds)";
+    print_header(mpi_rank, t1_desc);
 
-    rc = lib_a_init(mpi_rank, mpi_size, gpus_per_node, MPI_COMM_WORLD);
+    rc = lib_a_init(mpi_rank, mpi_size, gpus_per_node, MPI_COMM_WORLD, lib_a_mode);
     check_result(mpi_rank, rc, "lib_a", "init");
 
     int a_pe, a_npes;
