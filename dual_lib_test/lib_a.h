@@ -40,7 +40,7 @@ LIB_A_EXPORT int lib_a_init(int mpi_rank, int mpi_size,
  *   PE i → PE (i+1)%n_pes, value = pe + 1000
  * 返回 0 表示验证通过。
  */
-LIB_A_EXPORT int lib_a_ring_test(int mpi_rank);
+LIB_A_EXPORT int lib_a_ring_test(int mpi_rank, int test = 0);
 
 /*
  * 查询 lib_a 的 NVSHMEM 状态。

@@ -8,7 +8,7 @@ find_package(MPI REQUIRED)
 # GPU Architecture — 改为你的 GPU 架构
 #   70 = V100, 80 = A100, 90 = H100/H200, 100 = B200
 # ============================================================
-set(GPU_ARCH "80" CACHE STRING "CUDA SM architecture (e.g. 80, 90)")
+set(GPU_ARCH "90" CACHE STRING "CUDA SM architecture (e.g. 80, 90)")
 
 # ============================================================
 # 选项: 使用本地 NVSHMEM 源码编译（默认开启）

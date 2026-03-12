@@ -29,8 +29,20 @@ static bool s_initialized = false;
 static int s_init_count   = 0;  // 跟踪 init 次数
 
 // ===== Device kernel（在本 .so 的 device module 中）=====
-__global__ void lib_b_put_kernel(int *target, int value, int dest_pe) {
-    nvshmem_int_p(target, value, dest_pe);
+// 批量 put kernel：将 count 个 int 发送到目标 PE
+__global__ void lib_b_put_kernel(int *target, int *src, int count, int dest_pe) {
+    int idx = threadIdx.x + blockDim.x * blockIdx.x;
+    if (idx < count) {
+        nvshmem_int_p(target + idx, src[idx], dest_pe);
+    }
+}
+
+// 验证 kernel：检查所有元素是否符合预期
+__global__ void lib_b_check_kernel(int *buf, int *expected, int *error_count, int count) {
+    int idx = threadIdx.x + blockDim.x * blockIdx.x;
+    if (idx < count && buf[idx] != expected[idx]) {
+        atomicAdd(error_count, 1);
+    }
 }
 
 // ===== API 实现 =====
@@ -43,8 +55,9 @@ extern "C" int lib_b_init(int mpi_rank, int mpi_size,
     s_world_comm = world_comm;
     s_init_count++;
 
-    // 按 group_size 切分 communicator
-    s_group_id = mpi_rank / group_size;
+    // 按 group_size 切分 communicator（跨机分组：stride=group_size）
+    // 16 PE, group_size=4 → group 0: [0,4,8,12], group 1: [1,5,9,13], ...
+    s_group_id = mpi_rank % group_size;
     int rc = MPI_Comm_split(world_comm, s_group_id, mpi_rank, &s_group_comm);
     if (rc != MPI_SUCCESS) return -1;
 
@@ -73,7 +86,7 @@ extern "C" int lib_b_init(int mpi_rank, int mpi_size,
     return 0;
 }
 
-extern "C" int lib_b_ring_test(int mpi_rank) {
+extern "C" int lib_b_ring_test(int mpi_rank, int test) {
     if (!s_initialized) {
         printf("[lib_b][Rank %d] ERROR: not initialized\n", mpi_rank);
         return -1;
@@ -82,41 +95,84 @@ extern "C" int lib_b_ring_test(int mpi_rank) {
     int mype = nvshmem_my_pe();
     int npes = nvshmem_n_pes();
 
-    // 分配 symmetric buffer
-    int *buf = (int *)nvshmem_malloc(sizeof(int));
-    if (!buf) {
-        printf("[lib_b][Rank %d] ERROR: nvshmem_malloc failed\n", mpi_rank);
+    // 更大的数据量：256KB = 65536 个 int
+    const int COUNT = 65536;
+    const size_t BUF_SIZE = sizeof(int) * COUNT;
+
+    // 分配 symmetric buffer 和本地源数据
+    int *buf = (int *)nvshmem_malloc(BUF_SIZE);
+    int *src = nullptr;
+    cudaMalloc(&src, BUF_SIZE);
+    int *d_error_count = nullptr;
+    cudaMalloc(&d_error_count, sizeof(int));
+
+    if (!buf || !src || !d_error_count) {
+        printf("[lib_b][Rank %d] ERROR: nvshmem_malloc or cudaMalloc failed\n", mpi_rank);
+        if (buf) nvshmem_free(buf);
+        if (src) cudaFree(src);
+        if (d_error_count) cudaFree(d_error_count);
         return -1;
     }
-    cudaMemset(buf, 0, sizeof(int));
+
+    // 初始化源数据：每个元素 = mype * COUNT + i（便于验证）
+    int *h_src = new int[COUNT];
+    for (int i = 0; i < COUNT; i++) {
+        h_src[i] = mype * COUNT + i;
+    }
+    cudaMemcpy(src, h_src, BUF_SIZE, cudaMemcpyHostToDevice);
+    delete[] h_src;
+
+    cudaMemset(buf, 0, BUF_SIZE);
     nvshmem_barrier_all();
 
-    // Ring put: PE i → PE (i+1)%npes, value = mype + 2000
+    // Ring put: PE i → PE (i+1)%npes，批量发送 COUNT 个 int
     int next = (mype + 1) % npes;
-    lib_b_put_kernel<<<1, 1>>>(buf, mype + 2000, next);
+    const int BLOCK_SIZE = 256;
+    int grid_size = (COUNT + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+    lib_b_put_kernel<<<grid_size, BLOCK_SIZE>>>(buf, src, COUNT, next);
     cudaError_t err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
         printf("[lib_b][Rank %d] CUDA error: %s\n", mpi_rank, cudaGetErrorString(err));
         nvshmem_free(buf);
+        cudaFree(src);
+        cudaFree(d_error_count);
         return -1;
     }
     nvshmem_barrier_all();
 
-    // 验证
-    int result;
-    cudaMemcpy(&result, buf, sizeof(int), cudaMemcpyDeviceToHost);
-    int expected = ((mype - 1 + npes) % npes) + 2000;
-    nvshmem_free(buf);
+    // 验证：期望接收来自 prev PE 的数据
+    int prev = (mype - 1 + npes) % npes;
+    int *h_expected = new int[COUNT];
+    for (int i = 0; i < COUNT; i++) {
+        h_expected[i] = prev * COUNT + i;
+    }
+    int *d_expected = nullptr;
+    cudaMalloc(&d_expected, BUF_SIZE);
+    cudaMemcpy(d_expected, h_expected, BUF_SIZE, cudaMemcpyHostToDevice);
+    delete[] h_expected;
 
-    if (result != expected) {
-        printf("[lib_b][Rank %d] FAIL: ring put got %d, expected %d "
+    cudaMemset(d_error_count, 0, sizeof(int));
+    lib_b_check_kernel<<<grid_size, BLOCK_SIZE>>>(buf, d_expected, d_error_count, COUNT);
+    cudaDeviceSynchronize();
+
+    int error_count = 0;
+    cudaMemcpy(&error_count, d_error_count, sizeof(int), cudaMemcpyDeviceToHost);
+
+    nvshmem_free(buf);
+    cudaFree(src);
+    cudaFree(d_expected);
+    cudaFree(d_error_count);
+
+    if (error_count > 0) {
+        printf("[lib_b][Rank %d] FAIL: ring put got %d errors out of %d elements "
                "(mype=%d, npes=%d)\n",
-               mpi_rank, result, expected, mype, npes);
+               mpi_rank, error_count, COUNT, mype, npes);
         return -1;
     }
 
-    printf("[lib_b][Rank %d] ring OK: PE %d recv %d from PE %d (n_pes=%d)\n",
-           mpi_rank, mype, result, (mype - 1 + npes) % npes, npes);
+    printf("[lib_b][Rank %d] ring OK: PE %d recv %d elements (%.2f KB) from PE %d (n_pes=%d), test = %d\n",
+           mpi_rank, mype, COUNT, BUF_SIZE / 1024.0, prev, npes, test);
     fflush(stdout);
     return 0;
 }

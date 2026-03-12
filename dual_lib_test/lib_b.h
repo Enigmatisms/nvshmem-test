@@ -34,7 +34,7 @@ LIB_B_EXPORT int lib_b_init(int mpi_rank, int mpi_size,
  *   PE i → PE (i+1)%n_pes, value = pe + 2000
  * 返回 0 表示验证通过。
  */
-LIB_B_EXPORT int lib_b_ring_test(int mpi_rank);
+LIB_B_EXPORT int lib_b_ring_test(int mpi_rank, int test = 0);
 
 /*
  * 查询 lib_b 的 NVSHMEM 状态。
