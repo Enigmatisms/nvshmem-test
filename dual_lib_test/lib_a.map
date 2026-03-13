@@ -1,10 +1,7 @@
-/* Only export lib_a API functions, hide everything else */
+/* Only export lib_a_* API functions, hide everything else (including nvshmem) */
 {
     global:
-        lib_a_init;
-        lib_a_ring_test;
-        lib_a_query;
-        lib_a_finalize;
+        lib_a_*;
     local:
         *;
 };
