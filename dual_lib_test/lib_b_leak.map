@@ -12,11 +12,5 @@
         nvshmem*;
         nvshmemi_*;
     local:
-        /* CUDA device variable host shadows — must be per-.so */
-        nvshmemi_device_state_d;
-        nvshmemi_device_lib_version;
-        nvshmemi_device_lib_version_d;
-        nvshmemi_device_only_state;
-        nvshmemi_get_mem_handle;
         *;
 };

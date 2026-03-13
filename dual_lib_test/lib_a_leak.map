@@ -16,13 +16,5 @@
         nvshmem*;
         nvshmemi_*;
     local:
-        /* CUDA device variable host shadows — must be per-.so for correct
-         * cudaGetSymbolAddress / __cudaRegisterVar module isolation */
-        nvshmemi_device_state_d;
-        nvshmemi_device_lib_version;
-        nvshmemi_device_lib_version_d;
-        nvshmemi_device_only_state;
-        /* Device lib callback — each .so must use its own to return correct device ptr */
-        nvshmemi_get_mem_handle;
         *;
 };
