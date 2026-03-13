@@ -1,32 +1,31 @@
 /*
  * test_dlopen.cpp — 用 dlopen 复现 NVSHMEM 符号泄漏导致的 Hang
  *
- * 核心思路：
- *   test_dual_lib 直接链接 lib_a.so / lib_b.so（ELF 直接链接），
- *   动态链接器在 main() 之前就把所有同名符号一致地解析到先加载的 .so，
- *   导致第二个 init 被直接跳过（看到 already initialized）→ segfault 而非 hang。
+ * 核心思路：模拟线上 Python 加载 .so 的真实时序：
  *
- *   本测试用 dlopen(RTLD_GLOBAL) 模拟 Python 加载 .so 的行为：
- *   - 先 dlopen lib_b.so (DeepEP)，RTLD_GLOBAL 让符号全局可见
- *   - 再 dlopen lib_a.so (FlashMask)，部分符号被 interpose
- *   - lib_b init 成功（子组拓扑）
- *   - lib_a init 时由于部分 interpose 导致状态混乱 → HANG
+ *   1. dlopen lib_b.so (DeepEP / libpaddle.so)
+ *   2. lib_b init — 此时只有一个 .so，CUDA 注册表干净 → 成功
+ *   3. dlopen lib_a.so (FlashMask / libflashmaskv2.so)
+ *      → 如果 LEAK_SYMBOLS=ON，nvshmem 符号 interpose，CUDA device shadow 冲突
+ *   4. lib_a init — CUDA device state 被污染 → HANG 或 crash
+ *
+ * 这与线上一致：
+ *   import paddle → DeepEP init OK → flashmaskv2 加载 → FlashMask init HANG
  *
  * 前提：
- *   两个 .so 必须以 LEAK_SYMBOLS=ON 构建（不做符号隔离）。
+ *   LEAK_SYMBOLS=ON 构建复现 hang；LEAK_SYMBOLS=OFF 构建验证修复。
  *   cmake .. -DGPU_ARCH=80 -DLEAK_SYMBOLS=ON
  *
  * 运行：
  *   mpirun -np 8  ./test_dlopen              # 单机 8 GPU
  *   mpirun -np 16 -H n0:8,n1:8 ./test_dlopen # 双机
  *
- * 预期结果：
+ * 预期结果 (LEAK_SYMBOLS=ON):
  *   lib_b init 正常完成
- *   lib_a init hang（或 segfault/异常）—— 证明符号泄漏是根因
+ *   lib_a init hang（或 crash）—— 证明符号泄漏是根因
  *
- * 对比：
- *   如果两个 .so 用默认构建（符号隔离），本测试也能跑通，两个 init 都正常。
- *   这进一步验证：加上符号隔离就能修复问题。
+ * 预期结果 (LEAK_SYMBOLS=OFF):
+ *   lib_b init 正常，lib_a init 正常，ring test 全部通过
  */
 
 #include <cstdio>
@@ -113,11 +112,16 @@ int main(int argc, char *argv[]) {
         if (lib_b_group_size < 2) lib_b_group_size = 2;
     }
 
-    // .so 路径：默认同目录，可通过 LIB_DIR 环境变量指定
+    // .so 路径：优先使用 LIB_DIR 环境变量，否则用硬编码路径
     const char *lib_dir = getenv("LIB_DIR");
     char lib_a_path[512], lib_b_path[512];
-    snprintf(lib_a_path, sizeof(lib_a_path), "/root/paddlejob/share-storage/gpfs/system-public/heqianyue/test_shmem/nvshmem_tests/build/dual_lib_test/liblib_a.so");
-    snprintf(lib_b_path, sizeof(lib_b_path), "/root/paddlejob/share-storage/gpfs/system-public/heqianyue/test_shmem/nvshmem_tests/build/dual_lib_test/liblib_b.so");
+    if (lib_dir) {
+        snprintf(lib_a_path, sizeof(lib_a_path), "%s/liblib_a.so", lib_dir);
+        snprintf(lib_b_path, sizeof(lib_b_path), "%s/liblib_b.so", lib_dir);
+    } else {
+        snprintf(lib_a_path, sizeof(lib_a_path), "/root/paddlejob/share-storage/gpfs/system-public/heqianyue/test_shmem/nvshmem_tests/build/dual_lib_test/liblib_a.so");
+        snprintf(lib_b_path, sizeof(lib_b_path), "/root/paddlejob/share-storage/gpfs/system-public/heqianyue/test_shmem/nvshmem_tests/build/dual_lib_test/liblib_b.so");
+    }
 
     if (mpi_rank == 0) {
         const char *mode_str = (lib_a_mode == LIB_A_MODE_FULL) ? "FULL" : "STRIDE";
@@ -130,57 +134,40 @@ int main(int argc, char *argv[]) {
         printf("  lib_b group:     %d PEs per group\n", lib_b_group_size);
         printf("  lib_a path:      %s\n", lib_a_path);
         printf("  lib_b path:      %s\n", lib_b_path);
-        printf("  Loading order:   lib_b FIRST (DeepEP), lib_a SECOND (FlashMask)\n");
+        printf("  Timeline:        lib_b LOAD+INIT first, then lib_a LOAD+INIT\n");
         printf("==================================================\n\n");
         fflush(stdout);
     }
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
 
     // ================================================================
-    // Step 1: dlopen — 模拟 Python 的 import 顺序
-    //   先加载 lib_b (DeepEP/libpaddle.so)，用 RTLD_GLOBAL
-    //   再加载 lib_a (FlashMask/libflashmaskv2.so)，用 RTLD_GLOBAL
-    //   RTLD_GLOBAL 让 .so 的 GLOBAL 符号进入全局符号表
+    // Step 1: dlopen lib_b ONLY（模拟 import paddle）
+    //   此时进程中只有一个含 nvshmem 的 .so，CUDA 注册表干净
     // ================================================================
     if (mpi_rank == 0) {
-        printf("[Step 1] dlopen lib_b.so with RTLD_GLOBAL | RTLD_NOW ...\n");
+        printf("[Step 1] dlopen lib_b.so (DeepEP) with RTLD_GLOBAL | RTLD_NOW ...\n");
         fflush(stdout);
     }
     void *hb = load_lib(lib_b_path, RTLD_GLOBAL | RTLD_NOW);
 
-    if (mpi_rank == 0) {
-        printf("[Step 1] dlopen lib_a.so with RTLD_GLOBAL | RTLD_NOW ...\n");
-        fflush(stdout);
-    }
-    void *ha = load_lib(lib_a_path, RTLD_GLOBAL | RTLD_NOW);
-
-    if (mpi_rank == 0) {
-        printf("[Step 1] dlopen OK. Resolving symbols ...\n");
-        fflush(stdout);
-    }
-
-    // ================================================================
-    // Step 2: dlsym — 获取函数指针
-    // ================================================================
     auto fn_b_init      = load_sym<lib_b_init_fn>(hb, "lib_b_init");
     auto fn_b_ring_test = load_sym<lib_b_ring_test_fn>(hb, "lib_b_ring_test");
     auto fn_b_query     = load_sym<lib_b_query_fn>(hb, "lib_b_query");
     auto fn_b_finalize  = load_sym<lib_b_finalize_fn>(hb, "lib_b_finalize");
 
-    auto fn_a_init      = load_sym<lib_a_init_fn>(ha, "lib_a_init");
-    auto fn_a_ring_test = load_sym<lib_a_ring_test_fn>(ha, "lib_a_ring_test");
-    auto fn_a_hang_test = load_sym<lib_a_hang_test_fn>(ha, "lib_a_hang_test");
-    auto fn_a_query     = load_sym<lib_a_query_fn>(ha, "lib_a_query");
-    auto fn_a_finalize  = load_sym<lib_a_finalize_fn>(ha, "lib_a_finalize");
-
-    MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
+    if (mpi_rank == 0) {
+        printf("[Step 1] lib_b.so loaded OK, symbols resolved.\n");
+        fflush(stdout);
+    }
 
     // ================================================================
-    // Step 3: lib_b init FIRST（模拟 DeepEP 先初始化）
+    // Step 2: lib_b init（模拟 DeepEP 先初始化）
+    //   lib_a 还没加载，不存在符号冲突，预期成功
     // ================================================================
     if (mpi_rank == 0) {
-        printf("\n[Step 3] lib_b init (DeepEP-like, group_size=%d) ...\n",
+        printf("\n[Step 2] lib_b init (DeepEP-like, group_size=%d) ...\n",
                lib_b_group_size);
+        printf("  (lib_a not loaded yet — no symbol conflict possible)\n");
         fflush(stdout);
     }
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
@@ -189,7 +176,7 @@ int main(int argc, char *argv[]) {
     int global_rc;
     MPI_CHECK(MPI_Allreduce(&rc, &global_rc, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
     if (global_rc != 0) {
-        if (mpi_rank == 0) printf("  FAIL: lib_b init\n");
+        if (mpi_rank == 0) printf("  FAIL: lib_b init (rc=%d)\n", global_rc);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
     if (mpi_rank == 0) {
@@ -197,9 +184,44 @@ int main(int argc, char *argv[]) {
         fflush(stdout);
     }
 
+    // lib_b ring test — 验证 lib_b 自身通信正常
+    MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
+    rc = fn_b_ring_test(mpi_rank, 1);
+    MPI_CHECK(MPI_Allreduce(&rc, &global_rc, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
+    if (mpi_rank == 0)
+        printf("  lib_b ring_test: %s\n", global_rc == 0 ? "PASS" : "FAIL");
+
     // ================================================================
-    // Step 4: lib_a init SECOND（模拟 FlashMask 后初始化）
-    //   如果符号泄漏，这里预期 HANG 或异常
+    // Step 3: dlopen lib_a（模拟 FlashMask .so 加载）
+    //   如果 LEAK_SYMBOLS=ON:
+    //     lib_a 的 nvshmem GLOBAL 符号与 lib_b 的冲突
+    //     __cudaRegisterVar 用相同 host shadow 注册第二个 fatbin → 污染
+    //   如果 LEAK_SYMBOLS=OFF:
+    //     lib_a 的 nvshmem 符号全部 LOCAL，无冲突
+    // ================================================================
+    if (mpi_rank == 0) {
+        printf("\n[Step 3] dlopen lib_a.so (FlashMask) with RTLD_GLOBAL | RTLD_NOW ...\n");
+        printf("  >>> If LEAK_SYMBOLS=ON, CUDA device var registration will conflict <<<\n");
+        fflush(stdout);
+    }
+    MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
+    void *ha = load_lib(lib_a_path, RTLD_GLOBAL | RTLD_NOW);
+
+    auto fn_a_init      = load_sym<lib_a_init_fn>(ha, "lib_a_init");
+    auto fn_a_ring_test = load_sym<lib_a_ring_test_fn>(ha, "lib_a_ring_test");
+    auto fn_a_hang_test = load_sym<lib_a_hang_test_fn>(ha, "lib_a_hang_test");
+    auto fn_a_query     = load_sym<lib_a_query_fn>(ha, "lib_a_query");
+    auto fn_a_finalize  = load_sym<lib_a_finalize_fn>(ha, "lib_a_finalize");
+
+    if (mpi_rank == 0) {
+        printf("[Step 3] lib_a.so loaded OK, symbols resolved.\n");
+        fflush(stdout);
+    }
+
+    // ================================================================
+    // Step 4: lib_a init（模拟 FlashMask 后初始化）
+    //   LEAK_SYMBOLS=ON: 预期 HANG 或 crash（CUDA device state 被污染）
+    //   LEAK_SYMBOLS=OFF: 预期成功
     // ================================================================
     if (mpi_rank == 0) {
         const char *mode_str = (lib_a_mode == LIB_A_MODE_FULL) ? "FULL" : "STRIDE";
@@ -212,7 +234,7 @@ int main(int argc, char *argv[]) {
     rc = fn_a_init(mpi_rank, mpi_size, gpus_per_node, MPI_COMM_WORLD, lib_a_mode);
     MPI_CHECK(MPI_Allreduce(&rc, &global_rc, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
     if (global_rc != 0) {
-        if (mpi_rank == 0) printf("  FAIL: lib_a init\n");
+        if (mpi_rank == 0) printf("  FAIL: lib_a init (rc=%d)\n", global_rc);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
     if (mpi_rank == 0) {
@@ -237,17 +259,17 @@ int main(int argc, char *argv[]) {
     }
 
     // ================================================================
-    // Step 5b: Hang reproduction test
-    //   lib_a 用 expected_npes = mpi_size（lib_a 期望的 world size）做通信。
+    // Step 6: Hang reproduction test
+    //   lib_a 用 expected_npes = mpi_size（来自 MPI，不受 interpose 影响）
     //   如果符号泄漏导致实际 NVSHMEM world 只有 lib_b 的子组大小，
-    //   lib_a 向不存在的 PE 做 put → HANG。
+    //   lib_a 向不存在的 PE 做 put → HANG
     //
-    //   LEAK_SYMBOLS=ON:  expected(16) > actual(4) → HANG（复现生产问题）
+    //   LEAK_SYMBOLS=ON:  expected(16) > actual(4) → HANG
     //   LEAK_SYMBOLS=OFF: expected(16) == actual(16) → PASS
     // ================================================================
     int lib_a_expected_npes = (lib_a_mode == LIB_A_MODE_FULL) ? mpi_size : mpi_size / gpus_per_node;
     if (mpi_rank == 0) {
-        printf("\n[Step 5b] Hang test: lib_a communicates with expected_npes=%d ...\n",
+        printf("\n[Step 6] Hang test: lib_a communicates with expected_npes=%d ...\n",
                lib_a_expected_npes);
         printf("  actual n_pes=%d (from query)\n", a_npes);
         if (a_npes < lib_a_expected_npes)
@@ -266,10 +288,10 @@ int main(int argc, char *argv[]) {
         printf("  lib_a hang_test: %s\n", global_rc == 0 ? "PASS (no hang)" : "FAIL");
 
     // ================================================================
-    // Step 6: ring test 验证通信
+    // Step 7: ring test 验证通信
     // ================================================================
     if (mpi_rank == 0) {
-        printf("\n[Step 6] Ring test ...\n");
+        printf("\n[Step 7] Ring test ...\n");
         fflush(stdout);
     }
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
@@ -298,30 +320,11 @@ int main(int argc, char *argv[]) {
         fflush(stdout);
     }
 
-    static constexpr bool should_finalize_and_close = false;
-    if constexpr (should_finalize_and_close) {
-        // ================================================================
-        // Cleanup: finalize BEFORE dlclose
-        //   nvshmem 内部有 atexit(bootstrap_finalize) 回调指向 .so 代码段。
-        //   如果不先 finalize 就 dlclose，.so text/data 被 munmap 后
-        //   atexit handler 变成 dangling pointer → 进程退出时 segfault。
-        //   finalize 顺序：先 init 的后 finalize（栈式清理）。
-        //   不过我发现, finalize 会直接报错 crash。与 FlashMask 一样，我们貌似无法手动
-        // ================================================================
-        MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
-        fn_a_finalize();
-        MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
-        fn_b_finalize();
-        MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
-
-        dlclose(ha);
-        dlclose(hb);
-
-    }
-
+    // 不做 finalize 和 dlclose — 见 SKILL.md Section 4 说明:
+    // nvshmem 的 atexit(bootstrap_finalize) 指向 .so 代码段，
+    // dlclose 后变成 dangling pointer → segfault。
+    // 让进程退出自行清理，与线上 Python 行为一致。
 
     MPI_CHECK(MPI_Finalize());
     return 0;
 }
-
-
